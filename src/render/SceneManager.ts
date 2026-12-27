@@ -60,6 +60,9 @@ export class SceneManager {
     bId: string;
     spark: THREE.Mesh;
   }> = [];
+  private trackMats = new Map<string, { mat: THREE.MeshStandardMaterial; baseColor: string; baseEmissive: string; baseIntensity: number }>();
+  private activeDragPillarId: string | null = null;
+  private showFirstMovePulse = false;
   private bridgeOverlays = new Map<string, THREE.Mesh>();
   private tileStateOverlays = new Map<string, THREE.Mesh>();
   private ghostMesh: THREE.Mesh | null = null;
@@ -86,6 +89,7 @@ export class SceneManager {
   private foxSpriteMat: THREE.SpriteMaterial | null = null;
   private foxTex: THREE.CanvasTexture | null = null;
   private hearthLight: THREE.PointLight | null = null;
+  private burrowInnerMat: THREE.MeshStandardMaterial | null = null;
   private dustPoints: THREE.Points | null = null;
   private coolSpores: THREE.Points | null = null;
   private smokePuffs: SmokePuff[] = [];
@@ -110,13 +114,14 @@ export class SceneManager {
     this.renderer.toneMappingExposure = 1.02;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#131a36');
-    this.scene.fog = new THREE.FogExp2('#131a36', 0.015);
+    // Rich Storybook Twilight indigo cavern (replaces washed-out slate grey)
+    this.scene.background = new THREE.Color('#0f1430');
+    this.scene.fog = new THREE.FogExp2('#0f1430', 0.014);
 
     this.camera = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 80);
-    // Locked Hero Courtyard angle — cinematic cozy depth showcasing pillars & Burrow arch
-    this.camera.position.set(9, 12.5, 17.5);
-    this.camera.lookAt(0, 0, 0);
+    // Locked Hero Courtyard angle aimed slightly upward so tall pillars never clip the top edge!
+    this.camera.position.set(9, 13.5, 17.5);
+    this.camera.lookAt(0, 1.05, 0);
 
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
@@ -166,9 +171,9 @@ export class SceneManager {
     const aspect = this.width / this.height;
     const rows = this.currentLevel?.rows ?? 6;
     const cols = this.currentLevel?.cols ?? 6;
-    // Tighter Hero framing so the playable courtyard fills ~85%+ of the screen cleanly
-    const widthSpan = (rows + cols) * 0.64 + 1.55;
-    const heightSpan = (rows + cols) * 0.42 + 1.5;
+    // Balanced headroom so tall pillars + caps stay 100% inside the frame on every screen ratio
+    const widthSpan = (rows + cols) * 0.68 + 2.4;
+    const heightSpan = (rows + cols) * 0.5 + 3.1;
     const frustumH = Math.max(heightSpan, widthSpan / Math.max(aspect, 0.55));
     const frustumW = frustumH * aspect;
 
@@ -224,6 +229,9 @@ export class SceneManager {
     this.currentLevel = level;
     this.pillarVisuals.clear();
     this.linkArcs = [];
+    this.trackMats.clear();
+    this.activeDragPillarId = null;
+    this.showFirstMovePulse = level.id === 1;
     this.bridgeOverlays.clear();
     this.tileStateOverlays.clear();
     this.smokePuffs = [];
@@ -241,6 +249,7 @@ export class SceneManager {
     this.fairyState = 'TRAPPED';
     this.foxSpriteMat = null;
     this.hearthLight = null;
+    this.burrowInnerMat = null;
     this.dustPoints = null;
     this.coolSpores = null;
 
@@ -264,9 +273,9 @@ export class SceneManager {
   }
 
   private buildLighting(level: LevelDefinition): void {
-    // Enchanted twilight-indigo cavern ambient light (rich & pretty, never muddy black)
-    this.levelGroup.add(new THREE.AmbientLight('#43538c', 0.92));
-    this.levelGroup.add(new THREE.HemisphereLight('#8ea8ff', '#1e1b3a', 0.72));
+    // Rich Storybook Twilight ambient (deep indigo shadows, warm sunlit stone)
+    this.levelGroup.add(new THREE.AmbientLight('#4d5ea8', 0.85));
+    this.levelGroup.add(new THREE.HemisphereLight('#93b4ff', '#1b1742', 0.68));
 
     const dirVectors: Record<Direction, [number, number, number]> = {
       RIGHT: [-12, 12, 0],
@@ -275,33 +284,47 @@ export class SceneManager {
       UP: [0, 12, 12],
     };
 
+    // Soft feathered gradient texture for natural dusty sunbeams (no harsh cone edge!)
+    const beamCanvas = document.createElement('canvas');
+    beamCanvas.width = 128;
+    beamCanvas.height = 256;
+    const bctx = beamCanvas.getContext('2d')!;
+    const bg = bctx.createLinearGradient(0, 0, 0, 256);
+    bg.addColorStop(0, 'rgba(255, 226, 150, 0.28)');
+    bg.addColorStop(0.55, 'rgba(255, 226, 150, 0.12)');
+    bg.addColorStop(1, 'rgba(255, 226, 150, 0)');
+    bctx.fillStyle = bg;
+    bctx.fillRect(0, 0, 128, 256);
+    const beamTex = new THREE.CanvasTexture(beamCanvas);
+
     for (const src of level.sunSources) {
       const [lx, ly, lz] = dirVectors[src.direction];
-      const sun = new THREE.DirectionalLight('#ffdf96', level.sunSources.length > 1 ? 1.9 : 2.65);
+      const sun = new THREE.DirectionalLight('#ffdf92', level.sunSources.length > 1 ? 1.85 : 2.55);
       sun.position.set(lx, ly, lz);
       sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048);
       sun.shadow.camera.near = 1;
       sun.shadow.camera.far = 38;
-      sun.shadow.camera.left = -8.5;
-      sun.shadow.camera.right = 8.5;
-      sun.shadow.camera.top = 8.5;
-      sun.shadow.camera.bottom = -8.5;
+      sun.shadow.camera.left = -9.5;
+      sun.shadow.camera.right = 9.5;
+      sun.shadow.camera.top = 9.5;
+      sun.shadow.camera.bottom = -9.5;
       sun.shadow.bias = -0.0007;
       this.levelGroup.add(sun);
 
       const beam = new THREE.Mesh(
-        new THREE.CylinderGeometry(1.0, 3.8, 16, 16, 1, true),
+        new THREE.CylinderGeometry(1.3, 4.6, 15, 24, 1, true),
         new THREE.MeshBasicMaterial({
-          color: '#ffe59c',
+          map: beamTex,
+          color: '#ffe8a8',
           transparent: true,
-          opacity: 0.065,
+          opacity: 0.14,
           side: THREE.DoubleSide,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
         })
       );
-      beam.position.set(lx * 0.36, 4.8, lz * 0.36);
+      beam.position.set(lx * 0.34, 4.6, lz * 0.34);
       beam.quaternion.setFromUnitVectors(
         new THREE.Vector3(0, 1, 0),
         new THREE.Vector3(lx, ly, lz).normalize()
@@ -351,12 +374,13 @@ export class SceneManager {
     const tileGeo = new THREE.BoxGeometry(0.95, 0.24, 0.95);
     const overlayGeo = new THREE.PlaneGeometry(0.68, 0.68);
     const rimMat = new THREE.MeshStandardMaterial({
-      color: '#1b2236',
+      color: '#252d52',
       bumpMap: this.stoneBump,
-      bumpScale: 0.04,
-      roughness: 0.92,
+      bumpScale: 0.045,
+      roughness: 0.9,
     });
-    const mossMat = new THREE.MeshStandardMaterial({ color: '#45734f', roughness: 0.92 });
+    const mossMat = new THREE.MeshStandardMaterial({ color: '#3f7a58', roughness: 0.92 });
+    const pebbleMat = new THREE.MeshStandardMaterial({ color: '#4c577d', roughness: 0.88 });
 
     for (let r = -2; r <= rows + 1; r++) {
       for (let c = -2; c <= cols + 1; c++) {
@@ -412,11 +436,18 @@ export class SceneManager {
           rim.receiveShadow = true;
           this.levelGroup.add(rim);
 
-          if ((r * 5 + c * 3) % 3 === 0) {
-            const moss = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), mossMat);
-            moss.scale.set(1.2, 0.38, 1.1);
-            moss.position.set(pos.x + 0.14, 0.07, pos.z - 0.14);
-            this.levelGroup.add(moss);
+          // Natural irregular mossy cluster & tiny pebble instead of uniform round "green peas"
+          if ((r * 7 + c * 11) % 4 === 0) {
+            const mossA = new THREE.Mesh(new THREE.DodecahedronGeometry(0.16, 0), mossMat);
+            mossA.scale.set(1.5, 0.24, 0.95);
+            mossA.rotation.y = (r + c) * 0.7;
+            mossA.position.set(pos.x + 0.16, 0.075, pos.z - 0.18);
+            this.levelGroup.add(mossA);
+
+            const pebble = new THREE.Mesh(new THREE.DodecahedronGeometry(0.08, 0), pebbleMat);
+            pebble.scale.set(1.1, 0.6, 0.9);
+            pebble.position.set(pos.x - 0.22, 0.085, pos.z + 0.2);
+            this.levelGroup.add(pebble);
           }
         }
 
@@ -466,14 +497,43 @@ export class SceneManager {
     this.addLanternPost(botL.x + 0.15, botL.z - 0.55);
     this.addLanternPost(topR.x - 0.8, topR.z + 0.1);
 
-    // Glowing Golden Goal Tile + soft welcome beacon right in front of the Burrow
+    // Distant scenic outer cavern cliffs & soft glowing groves to fill widescreen Landscape sides!
+    const farCliffMat = new THREE.MeshStandardMaterial({
+      color: '#192042',
+      bumpMap: this.stoneBump,
+      bumpScale: 0.05,
+      roughness: 0.96,
+    });
+    const farSpecs: Array<[number, number, number, number]> = [
+      [-cols * 0.5 - 3.6, -1.8, 4.2, 1.5],
+      [-cols * 0.5 - 4.4, 0.8, 3.6, 1.8],
+      [-cols * 0.5 - 3.4, 3.2, 2.8, 1.3],
+      [cols * 0.5 + 4.3, -2.2, 4.0, 1.6],
+      [cols * 0.5 + 5.0, 0.7, 3.2, 1.7],
+      [cols * 0.5 + 4.4, 3.1, 2.6, 1.35],
+    ];
+    for (const [fx, fz, fh, fr] of farSpecs) {
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(fr, 0), farCliffMat);
+      rock.scale.set(1.15, fh / (fr * 1.4), 1.05);
+      rock.position.set(fx, fh * 0.34, fz);
+      rock.receiveShadow = true;
+      this.levelGroup.add(rock);
+    }
+
+    // Extra side mushroom groves & glowing crystal clusters in the outer cave wings
+    this.addMushrooms(-cols * 0.5 - 2.35, 2.1, '#a855f7', '#38bdf8');
+    this.addMushrooms(cols * 0.5 + 2.35, 1.8, '#38bdf8', '#f472b6');
+    this.addCrystalCluster(-cols * 0.5 - 2.8, -0.35, '#818cf8', '#38bdf8');
+    this.addCrystalCluster(cols * 0.5 + 2.75, -0.45, '#e879f9', '#67e8f9');
+
+    // Glowing Golden Goal Tile right in front of the Burrow (no separate floating spotlight cylinder!)
     const gp = this.gridToWorld(level.burrowGoal.row, level.burrowGoal.col);
     const goal = new THREE.Mesh(
       new THREE.RingGeometry(0.18, 0.45, 4),
       new THREE.MeshBasicMaterial({
         color: '#fde047',
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.92,
         side: THREE.DoubleSide,
       })
     );
@@ -482,21 +542,7 @@ export class SceneManager {
     goal.position.set(gp.x, 0.018, gp.z);
     this.levelGroup.add(goal);
     this.goalRing = goal;
-
-    const beacon = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.28, 0.44, 0.72, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: '#fde68a',
-        transparent: true,
-        opacity: 0.16,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    beacon.position.set(gp.x, 0.36, gp.z);
-    this.levelGroup.add(beacon);
-    this.goalBeacon = beacon;
+    this.goalBeacon = null;
   }
 
   private addMushrooms(wx: number, wz: number, hex1: string, hex2: string): void {
@@ -592,77 +638,99 @@ export class SceneManager {
   private buildBurrow(level: LevelDefinition): void {
     const gp = this.gridToWorld(level.burrowGoal.row, level.burrowGoal.col);
     const burrow = new THREE.Group();
-    burrow.position.set(gp.x + 0.86, 0, gp.z);
-    burrow.rotation.y = -Math.PI / 2;
+    // Grounded hobbit-style stone arch den right behind the golden goal tile, facing cleanly toward the Hero camera
+    burrow.position.set(gp.x + 0.58, 0, gp.z - 0.34);
+    burrow.rotation.y = -0.34;
 
-    const stoneMat = new THREE.MeshStandardMaterial({
-      color: '#475569',
+    const archStoneMat = new THREE.MeshStandardMaterial({
+      color: '#6b7296',
       bumpMap: this.stoneBump,
       bumpScale: 0.05,
-      roughness: 0.88,
+      roughness: 0.85,
+    });
+    const moundMat = new THREE.MeshStandardMaterial({
+      color: '#2e5948',
+      roughness: 0.94,
     });
 
-    const shell = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.72, 0.82, 0.9, 12, 1, false, 0, Math.PI),
-      new THREE.MeshStandardMaterial({ color: '#273046', roughness: 0.92 })
+    // Grassy earth mound tucked BEHIND the stone arch (never covering the doorway!)
+    const mound = new THREE.Mesh(
+      new THREE.SphereGeometry(0.86, 16, 12, 0, Math.PI * 2, 0, Math.PI / 2),
+      moundMat
     );
-    shell.rotation.z = Math.PI / 2;
-    shell.rotation.y = Math.PI / 2;
-    shell.position.set(0, 0.42, -0.18);
-    burrow.add(shell);
+    mound.scale.set(1.12, 0.98, 0.86);
+    mound.position.set(0, 0, -0.44);
+    mound.castShadow = true;
+    mound.receiveShadow = true;
+    burrow.add(mound);
 
-    for (let i = 0; i < 7; i++) {
-      const t = (i / 6) * Math.PI;
-      const stone = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 0.26), stoneMat);
-      stone.position.set(Math.cos(t) * 0.58, 0.14 + Math.sin(t) * 0.6, 0.24);
-      stone.rotation.z = t - Math.PI / 2;
-      burrow.add(stone);
+    // Carved stone half-arch framing the cozy entrance
+    const arch = new THREE.Mesh(
+      new THREE.TorusGeometry(0.54, 0.14, 10, 20, Math.PI),
+      archStoneMat
+    );
+    arch.position.set(0, 0.08, 0.18);
+    arch.castShadow = true;
+    burrow.add(arch);
+
+    // Base stone pillars supporting left/right ends of the arch
+    for (const side of [-1, 1]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.24, 0.28), archStoneMat);
+      post.position.set(side * 0.54, 0.12, 0.18);
+      burrow.add(post);
     }
 
-    const moss = new THREE.Mesh(
-      new THREE.SphereGeometry(0.72, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2),
-      new THREE.MeshStandardMaterial({ color: '#4d7c5b', roughness: 0.92 })
+    // Recessed warm amber interior tunnel (shifts smoothly to pulsing crimson red when a crystal lock is closed!)
+    const innerMat = new THREE.MeshStandardMaterial({
+      color: '#92400e',
+      emissive: '#b45309',
+      emissiveIntensity: 0.65,
+      roughness: 0.9,
+    });
+    this.burrowInnerMat = innerMat;
+    const innerBack = new THREE.Mesh(
+      new THREE.CircleGeometry(0.49, 18, 0, Math.PI),
+      innerMat
     );
-    moss.scale.set(1.05, 0.5, 0.95);
-    moss.position.set(0, 0.68, -0.05);
-    burrow.add(moss);
+    innerBack.position.set(0, 0.08, 0.05);
+    burrow.add(innerBack);
 
+    // Cozy curved golden straw bed inside the arch floor
     const straw = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.42, 0.48, 0.14, 12),
+      new THREE.CylinderGeometry(0.44, 0.48, 0.12, 14),
       new THREE.MeshStandardMaterial({
-        color: '#f59e0b',
-        emissive: '#b45309',
-        emissiveIntensity: 0.45,
+        color: '#d97706',
+        emissive: '#92400e',
+        emissiveIntensity: 0.4,
+        roughness: 0.92,
       })
     );
-    straw.position.set(0, 0.08, 0.05);
+    straw.position.set(0, 0.05, 0.08);
     burrow.add(straw);
 
-    const lantern = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.07, 0.14, 6),
-      new THREE.MeshStandardMaterial({
-        color: '#fde047',
-        emissive: '#f59e0b',
-        emissiveIntensity: 2.1,
-      })
-    );
-    lantern.position.set(-0.58, 0.46, 0.4);
-    burrow.add(lantern);
+    // Stone doorstep connecting seamlessly into the goal tile
+    const step = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.08, 0.34), archStoneMat);
+    step.position.set(0, 0.02, 0.34);
+    step.receiveShadow = true;
+    burrow.add(step);
 
-    const light = new THREE.PointLight('#ffbd59', 4.2, 5.4);
-    light.position.set(0, 0.55, 0.28);
+    // Single warm hearth light recessed INSIDE the burrow casting cozy glow outward across the doorstep
+    const light = new THREE.PointLight('#ffaa44', 3.2, 4.6);
+    light.position.set(0, 0.36, 0.14);
     burrow.add(light);
     this.hearthLight = light;
 
-    // Cozy fairy-light orbs framing the Burrow arch
-    const fairyColors = ['#fde047', '#fda4af', '#7dd3fc'];
+    // Tiny subtle fairy-light beads along the stone arch rim
+    const beadColors = ['#fde047', '#fda4af', '#7dd3fc'];
     for (let i = 0; i < 3; i++) {
-      const f = new THREE.Mesh(
-        new THREE.SphereGeometry(0.055, 8, 8),
-        new THREE.MeshBasicMaterial({ color: fairyColors[i] })
+      const t = 0.25 + i * 0.25;
+      const angle = t * Math.PI;
+      const bead = new THREE.Mesh(
+        new THREE.SphereGeometry(0.048, 8, 8),
+        new THREE.MeshBasicMaterial({ color: beadColors[i] })
       );
-      f.position.set(-0.4 + i * 0.4, 0.78 + (i === 1 ? 0.16 : 0), 0.38);
-      burrow.add(f);
+      bead.position.set(Math.cos(angle) * 0.56, 0.08 + Math.sin(angle) * 0.56, 0.32);
+      burrow.add(bead);
     }
 
     this.levelGroup.add(burrow);
@@ -676,20 +744,38 @@ export class SceneManager {
       const midC = isVert ? p.col : (p.trackMin + p.trackMax) / 2;
       const pos = this.gridToWorld(midR, midC);
 
+      const baseColor = p.momentum ? '#0284c7' : p.linkGroup ? '#6b21a8' : '#181412';
+      const baseEmissive = p.momentum ? '#0369a1' : p.linkGroup ? '#581c87' : '#000000';
+      const baseIntensity = p.momentum || p.linkGroup ? 0.55 : 0;
       const mat = new THREE.MeshStandardMaterial({
-        color: p.momentum ? '#0284c7' : p.linkGroup ? '#6b21a8' : '#181412',
-        emissive: p.momentum ? '#0369a1' : p.linkGroup ? '#581c87' : '#000000',
-        emissiveIntensity: p.momentum || p.linkGroup ? 0.55 : 0,
+        color: baseColor,
+        emissive: baseEmissive,
+        emissiveIntensity: baseIntensity,
         roughness: p.momentum ? 0.25 : 0.95,
       });
+      this.trackMats.set(p.id, { mat, baseColor, baseEmissive, baseIntensity });
 
       const groove = new THREE.Mesh(
-        new THREE.BoxGeometry(isVert ? 0.18 : len, 0.03, isVert ? len : 0.18),
+        new THREE.BoxGeometry(isVert ? 0.16 : len, 0.024, isVert ? len : 0.16),
         mat
       );
       groove.position.set(pos.x, 0.005, pos.z);
       groove.receiveShadow = true;
       this.levelGroup.add(groove);
+
+      // Clean rounded stone end-caps flush with the recessed rail (no ugly floating cones!)
+      for (const dir of [-1, 1]) {
+        const endVal = dir === -1 ? p.trackMin : p.trackMax;
+        const er = isVert ? endVal + dir * 0.27 : p.row;
+        const ec = isVert ? p.col : endVal + dir * 0.27;
+        const ep = this.gridToWorld(er, ec);
+        const cap = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.08, 0.08, 0.025, 12),
+          mat
+        );
+        cap.position.set(ep.x, 0.005, ep.z);
+        this.levelGroup.add(cap);
+      }
 
       // Add chunky icy stopper bumpers at both ends of momentum tracks
       if (p.momentum) {
@@ -916,22 +1002,12 @@ export class SceneManager {
       this.switchVisuals.push({ row: sw.row, col: sw.col, crystal, mat, haloMat });
     }
 
-    // Matching crimson sealed barrier right in front of the Burrow doorway (no cluttering line!)
-    const gate = new THREE.Mesh(
-      new THREE.BoxGeometry(0.11, 0.98, 0.88),
-      new THREE.MeshBasicMaterial({
-        color: '#f43f5e',
-        transparent: true,
-        opacity: 0.78,
-      })
-    );
-    gate.position.set(gp.x + 0.48, 0.49, gp.z);
-    this.levelGroup.add(gate);
-    this.gateMesh = gate;
+    // No flat red sheet! The Burrow's own hearth light & inner glow turn crimson red when locked.
+    this.gateMesh = null;
 
     // Matching crimson/gold rim light washing the front of the Burrow arch
-    const archLight = new THREE.PointLight('#fb7185', 3.4, 3.8);
-    archLight.position.set(gp.x + 0.38, 0.65, gp.z);
+    const archLight = new THREE.PointLight('#fb7185', 2.8, 3.6);
+    archLight.position.set(gp.x + 0.38, 0.58, gp.z);
     this.levelGroup.add(archLight);
     this.gateArchLight = archLight;
   }
@@ -1190,6 +1266,15 @@ export class SceneManager {
     this.ghostMesh.visible = true;
   }
 
+  setActiveDragPillar(pillarId: string | null): void {
+    this.activeDragPillarId = pillarId;
+    if (pillarId) this.showFirstMovePulse = false;
+  }
+
+  dismissFirstMovePulse(): void {
+    this.showFirstMovePulse = false;
+  }
+
   renderFrame(
     dt: number,
     elapsed: number,
@@ -1211,8 +1296,32 @@ export class SceneManager {
       vis.group.position.set(wp.x, 0, wp.z);
 
       const isHinted = hintStep?.pillarId === p.id;
-      vis.plinthMat.emissive.set(isHinted ? '#d97706' : '#000000');
-      vis.plinthMat.emissiveIntensity = isHinted ? 0.65 : 0;
+      const isFirstPulse = this.showFirstMovePulse && p.id === 'pC';
+      const isActive = this.activeDragPillarId === p.id;
+      if (isHinted || isActive) {
+        vis.plinthMat.emissive.set(isActive ? '#fbbf24' : '#d97706');
+        vis.plinthMat.emissiveIntensity = isActive ? 0.72 : 0.65;
+      } else if (isFirstPulse) {
+        vis.plinthMat.emissive.set('#fbbf24');
+        vis.plinthMat.emissiveIntensity = 0.25 + Math.sin(elapsed * 4.2) * 0.22;
+      } else {
+        vis.plinthMat.emissive.set('#000000');
+        vis.plinthMat.emissiveIntensity = 0;
+      }
+
+      const tm = this.trackMats.get(p.id);
+      if (tm) {
+        if (isActive) {
+          tm.mat.emissive.set('#fbbf24');
+          tm.mat.emissiveIntensity = 0.8;
+        } else if (isFirstPulse) {
+          tm.mat.emissive.set('#f59e0b');
+          tm.mat.emissiveIntensity = 0.22 + Math.sin(elapsed * 4.2) * 0.18;
+        } else {
+          tm.mat.emissive.set(tm.baseEmissive);
+          tm.mat.emissiveIntensity = tm.baseIntensity;
+        }
+      }
     }
 
     for (const l of this.linkArcs) {
@@ -1283,8 +1392,29 @@ export class SceneManager {
       }
     }
 
+    const hasSwitches = this.switchVisuals.length > 0;
+    const isGateLocked = hasSwitches && !evaluation.gateUnlocked;
+
     if (this.hearthLight) {
-      this.hearthLight.intensity = 3.2 + Math.sin(elapsed * 6.5) * 0.35;
+      if (isGateLocked) {
+        this.hearthLight.color.set('#f43f5e');
+        this.hearthLight.intensity = 3.2 + Math.sin(elapsed * 5.2) * 0.6;
+      } else {
+        this.hearthLight.color.set('#ffaa44');
+        this.hearthLight.intensity = 3.2 + Math.sin(elapsed * 6.5) * 0.35;
+      }
+    }
+
+    if (this.burrowInnerMat) {
+      if (isGateLocked) {
+        this.burrowInnerMat.color.set('#be123c');
+        this.burrowInnerMat.emissive.set('#e11d48');
+        this.burrowInnerMat.emissiveIntensity = 0.85 + Math.sin(elapsed * 5.2) * 0.25;
+      } else {
+        this.burrowInnerMat.color.set('#92400e');
+        this.burrowInnerMat.emissive.set('#b45309');
+        this.burrowInnerMat.emissiveIntensity = 0.65;
+      }
     }
 
     const bridgeSet = new Set((evaluation.bridgePath ?? []).map((p) => `${p.row},${p.col}`));
@@ -1299,9 +1429,9 @@ export class SceneManager {
       const hits = evaluation.sunHitCount[r]?.[c] ?? 0;
 
       if (isSafe) {
-        // Unmistakably safe cool deep shadow
-        mat.color.set('#0f172a');
-        mat.opacity = 0.42;
+        // Rich velvety twilight-indigo safe shadow (makes golden tiles & Lumi pop!)
+        mat.color.set('#1a214d');
+        mat.opacity = 0.52;
       } else if (totalSuns > 1 && hits < totalSuns) {
         // Partial shadow (1 sun blocked, 1 sun still hitting!) — warm amber warning tint
         mat.color.set('#f59e0b');
@@ -1316,9 +1446,6 @@ export class SceneManager {
         ? 0.24 + Math.sin(elapsed * 4) * 0.06
         : 0;
     }
-
-    const hasSwitches = this.switchVisuals.length > 0;
-    const isGateLocked = hasSwitches && !evaluation.gateUnlocked;
 
     if (this.goalRing) {
       const gMat = this.goalRing.material as THREE.MeshBasicMaterial;

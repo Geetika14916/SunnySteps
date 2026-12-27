@@ -94,29 +94,38 @@ body,
   transform: scale(0.92);
 }
 
+.top-left-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .level-pill {
   background: linear-gradient(180deg, rgba(24, 30, 56, 0.86) 0%, rgba(12, 16, 30, 0.88) 100%);
   backdrop-filter: blur(12px);
   border: 1px solid rgba(246, 216, 156, 0.32);
   border-radius: 999px;
-  padding: 5px 15px;
-  text-align: center;
+  padding: 5px 14px;
+  text-align: left;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 240, 200, 0.18);
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .level-pill .title {
   font-weight: 700;
   font-size: 11.5px;
-  letter-spacing: 0.7px;
+  letter-spacing: 0.6px;
   color: var(--gold);
+  white-space: nowrap;
 }
 
 .stars-row {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  margin-top: 2px;
+  gap: 3px;
   font-size: 11px;
 }
 
@@ -185,7 +194,7 @@ body,
   z-index: 20;
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   gap: 12px;
   padding:
     8px

@@ -254,6 +254,7 @@ export default function App() {
     const pickedId = scene.pickPillarId(e.clientX, e.clientY, rect);
     if (pickedId) {
       audioService.select();
+      scene.setActiveDragPillar(pickedId);
       dragRef.current = { pillarId: pickedId, preview: null };
       canvas.setPointerCapture(e.pointerId);
       return;
@@ -291,6 +292,7 @@ export default function App() {
     if (!drag.pillarId) return;
     const scene = sceneRef.current;
     scene?.setGhostPreview(null);
+    scene?.setActiveDragPillar(null);
 
     if (drag.preview) {
       const res = applyPillarMove(
@@ -405,7 +407,7 @@ export default function App() {
     <div className="app-shell">
       <div className="phone-frame">
         <div className="top-bar">
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div className="top-left-group">
             <button className="icon-btn" onClick={() => setShowSettings(true)} aria-label="Settings">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="12" cy="12" r="3" />
@@ -420,24 +422,23 @@ export default function App() {
                 <rect x="14" y="14" width="7" height="7" rx="1.5" />
               </svg>
             </button>
-          </div>
-
-          <div className="level-pill">
-            <div className="title">LVL {currentLevel.id} • {currentLevel.title}</div>
-            <div className="stars-row">
-              {[1, 2, 3].map((s) => (
-                <span key={s} className={s <= liveStars ? 'star-on' : 'star-off'}>★</span>
-              ))}
-              {currentLevel.bonusFirefly && (
-                <span
-                  className={`firefly-badge ${fireflyCaught ? 'caught' : ''}`}
-                  title={fireflyCaught ? 'Starberry Eaten!' : 'Starberry'}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
-                  </svg>
-                </span>
-              )}
+            <div className="level-pill">
+              <div className="title">LVL {currentLevel.id} • {currentLevel.title}</div>
+              <div className="stars-row">
+                {[1, 2, 3].map((s) => (
+                  <span key={s} className={s <= liveStars ? 'star-on' : 'star-off'}>★</span>
+                ))}
+                {currentLevel.bonusFirefly && (
+                  <span
+                    className={`firefly-badge ${fireflyCaught ? 'caught' : ''}`}
+                    title={fireflyCaught ? 'Starberry Eaten!' : 'Starberry'}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
+                    </svg>
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
