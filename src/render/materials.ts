@@ -87,22 +87,112 @@ export function createMonolithTexture(): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
+  // Warm sculpted ivory-sandstone top grading to cool mossy slate base
   const grad = ctx.createLinearGradient(0, 0, 0, size);
-  grad.addColorStop(0, '#cbb79b');
-  grad.addColorStop(0.5, '#9d8d78');
-  grad.addColorStop(1, '#6f6358');
+  grad.addColorStop(0, '#dfd0b8');
+  grad.addColorStop(0.28, '#bfb09a');
+  grad.addColorStop(0.72, '#877d78');
+  grad.addColorStop(1, '#4f5260');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 700; i++) {
+  // Subtle carved ashlar stone joints for hand-crafted architecture feel
+  ctx.strokeStyle = 'rgba(28, 24, 34, 0.28)';
+  ctx.lineWidth = 3;
+  [size * 0.25, size * 0.52, size * 0.78].forEach((y) => {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(size, y);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 246, 226, 0.14)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, y + 3);
+    ctx.lineTo(size, y + 3);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(28, 24, 34, 0.28)';
+    ctx.lineWidth = 3;
+  });
+
+  // Fine mineral grain & weathering speckles
+  for (let i = 0; i < 900; i++) {
     const x = hash(i, 21) * size;
     const y = hash(i, 22) * size;
     ctx.fillStyle =
-      hash(i, 24) > 0.5 ? 'rgba(255, 245, 225, 0.14)' : 'rgba(32, 24, 18, 0.16)';
+      hash(i, 24) > 0.5 ? 'rgba(255, 245, 225, 0.16)' : 'rgba(26, 22, 34, 0.18)';
     ctx.beginPath();
-    ctx.arc(x, y, 1 + hash(i, 23) * 2, 0, Math.PI * 2);
+    ctx.arc(x, y, 0.8 + hash(i, 23) * 2.1, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  // Soft creeping moss patches near the bottom of each stone pillar
+  for (let m = 0; m < 18; m++) {
+    const mx = hash(m, 31) * size;
+    const my = size * (0.78 + hash(m, 32) * 0.2);
+    const mr = 5 + hash(m, 33) * 11;
+    ctx.fillStyle = `rgba(56, 118, 86, ${0.28 + hash(m, 34) * 0.26})`;
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Crisp glacial ice texture with frosted snow top, deep blue-teal base, and crystalline crack facets */
+export function createIceTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  const grad = ctx.createLinearGradient(0, 0, 0, size);
+  grad.addColorStop(0, '#f0f9ff');
+  grad.addColorStop(0.24, '#bae6fd');
+  grad.addColorStop(0.62, '#38bdf8');
+  grad.addColorStop(1, '#0c4a6e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Diagonal faceted shimmer bands (classic stylized iceberg look)
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.beginPath();
+  ctx.moveTo(0, size * 0.12);
+  ctx.lineTo(size * 0.55, 0);
+  ctx.lineTo(size * 0.72, 0);
+  ctx.lineTo(0, size * 0.34);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+  ctx.beginPath();
+  ctx.moveTo(size * 0.2, size);
+  ctx.lineTo(size, size * 0.32);
+  ctx.lineTo(size, size * 0.46);
+  ctx.lineTo(size * 0.42, size);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sharp hairline crystalline crack lines
+  ctx.strokeStyle = 'rgba(224, 242, 254, 0.78)';
+  ctx.lineWidth = 2.2;
+  [
+    [[34, 48], [86, 98], [62, 165]],
+    [[172, 28], [134, 112], [190, 178]],
+    [[96, 174], [142, 224]],
+  ].forEach((pts) => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.stroke();
+  });
+
+  // Frosted white snow cap along top edge
+  ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+  ctx.fillRect(0, 0, size, 22);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -264,9 +354,15 @@ export function createFairyTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Loads a sprite from public/assets and cleanly chroma-keys its neon green background */
-function loadChromaKeyTexture(src: string): Promise<THREE.CanvasTexture | null> {
-  return new Promise((resolve) => {
+const chromaCanvasCache = new Map<string, Promise<HTMLCanvasElement | null>>();
+const chromaDataUrlCache = new Map<string, Promise<string>>();
+
+/** Loads a sprite from public/assets and cleanly chroma-keys its neon green background into a cropped canvas */
+function loadChromaKeyCanvas(src: string): Promise<HTMLCanvasElement | null> {
+  const existing = chromaCanvasCache.get(src);
+  if (existing) return existing;
+
+  const promise = new Promise<HTMLCanvasElement | null>((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -313,24 +409,65 @@ function loadChromaKeyTexture(src: string): Promise<THREE.CanvasTexture | null> 
       cropped.width = cw;
       cropped.height = ch;
       cropped.getContext('2d')!.drawImage(raw, minX, minY, cw, ch, 0, 0, cw, ch);
-
-      const tex = new THREE.CanvasTexture(cropped);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.needsUpdate = true;
-      resolve(tex);
+      resolve(cropped);
     };
     img.onerror = () => resolve(null);
     img.src = src;
   });
+
+  chromaCanvasCache.set(src, promise);
+  return promise;
 }
 
-/** Loads lumi-fox.jpg and cleanly chroma-keys neon green background */
-export function loadLumiTexture(): Promise<THREE.CanvasTexture | null> {
-  return loadChromaKeyTexture('/assets/lumi-fox.jpg');
+/** Loads a sprite (.png transparent directly, or .jpg with green chroma-key) as a Three.js Texture */
+export function loadChromaKeyTexture(src: string): Promise<THREE.Texture | null> {
+  if (src.toLowerCase().endsWith('.png')) {
+    return new Promise((resolve) => {
+      const loader = new THREE.TextureLoader();
+      loader.load(
+        src,
+        (tex) => {
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.needsUpdate = true;
+          resolve(tex);
+        },
+        undefined,
+        () => resolve(null)
+      );
+    });
+  }
+  return loadChromaKeyCanvas(src).then((canvas) => {
+    if (!canvas) return null;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
+}
+
+/** Loads a sprite as a transparent URL (returns .png directly, or chroma-keys .jpg) */
+export function loadChromaKeyDataUrl(src: string): Promise<string> {
+  if (src.toLowerCase().endsWith('.png')) {
+    return Promise.resolve(src);
+  }
+  const existing = chromaDataUrlCache.get(src);
+  if (existing) return existing;
+
+  const promise = loadChromaKeyCanvas(src).then((canvas) => {
+    if (!canvas) return src;
+    return canvas.toDataURL('image/png');
+  });
+  chromaDataUrlCache.set(src, promise);
+  return promise;
+}
+
+/** Loads default Snow Lumi PNG sprite */
+export function loadLumiTexture(): Promise<THREE.Texture | null> {
+  return loadChromaKeyTexture('/assets/skins/snow.png');
 }
 
 /** Loads starberry.jpg and cleanly chroma-keys neon green background */
-export function loadFairyTexture(): Promise<THREE.CanvasTexture | null> {
+export function loadFairyTexture(): Promise<THREE.Texture | null> {
   return loadChromaKeyTexture('/assets/starberry.jpg');
 }
 

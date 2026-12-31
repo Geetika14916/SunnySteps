@@ -318,3 +318,24 @@ export function calculateStars(movesUsed: number, parMoves: number): 1 | 2 | 3 {
   return 1;
 }
 
+/**
+ * Anti-farming reward matrix (single source of truth):
+ * - First clear: base +20 + +10 per star above 1 (1★=20, 2★=30, 3★=40)
+ * - Replay upgrade (e.g. 2★→3★): ONLY the new-star delta (+10/star), never base +20 again
+ * - Replay same/worse: 0 Sunstones
+ * - Starberry is its own separate currency (+1 only first time eaten — no coin double-pay!)
+ */
+export function calculateLevelReward(
+  starsEarned: 1 | 2 | 3,
+  prevBestStars: 0 | 1 | 2 | 3,
+  ateBerry: boolean,
+  prevHadBerry: boolean
+): { sunstones: number; newBerry: boolean } {
+  const isFirstClear = prevBestStars === 0;
+  const sunstones = isFirstClear
+    ? 20 + (starsEarned - 1) * 10
+    : Math.max(0, starsEarned - prevBestStars) * 10;
+  const newBerry = ateBerry && !prevHadBerry;
+  return { sunstones, newBerry };
+}
+

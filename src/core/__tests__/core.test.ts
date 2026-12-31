@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LEVELS } from '../../levels/levels';
-import { applyPillarMove, calculateStars, evaluateBoard, findSafePath } from '../rules';
+import { applyPillarMove, calculateLevelReward, calculateStars, evaluateBoard, findSafePath } from '../rules';
 import { solveLevel } from '../solver';
 import type { LevelDefinition } from '../types';
 
@@ -166,6 +166,19 @@ describe('SunnyStep V2 Zero-Loophole Core Engine', () => {
         `Level ${lvl.id} (${lvl.title}) Starberry must be reachable from Lumi`
       ).not.toBeNull();
     }
+  });
+
+  it('prevents coin farming and keeps Starberry as a separate currency', () => {
+    expect(calculateLevelReward(1, 0, false, false)).toEqual({ sunstones: 20, newBerry: false });
+    expect(calculateLevelReward(2, 0, false, false)).toEqual({ sunstones: 30, newBerry: false });
+    expect(calculateLevelReward(3, 0, true, false)).toEqual({ sunstones: 40, newBerry: true });
+    // Replay 2★ -> 3★ pays ONLY delta (+10), never base +20 again
+    expect(calculateLevelReward(3, 2, false, false)).toEqual({ sunstones: 10, newBerry: false });
+    // Replay 1★ -> 3★ pays ONLY delta (+20)
+    expect(calculateLevelReward(3, 1, false, false)).toEqual({ sunstones: 20, newBerry: false });
+    // Replay same/lower stars pays 0 and does not double-award Starberry
+    expect(calculateLevelReward(3, 3, true, true)).toEqual({ sunstones: 0, newBerry: false });
+    expect(calculateLevelReward(2, 3, true, false)).toEqual({ sunstones: 0, newBerry: true });
   });
 });
 

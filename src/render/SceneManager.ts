@@ -19,9 +19,15 @@ import {
   createPillarCapTexture,
   createSandstoneTexture,
   createStoneBumpTexture,
+  loadChromaKeyTexture,
   loadFairyTexture,
   loadLumiTexture,
 } from './materials';
+import {
+  createBridgeShimmerMaterial,
+  createGodRayMaterial,
+  createMistShaderMaterial,
+} from './shaders';
 
 interface PillarVisual {
   id: string;
@@ -30,6 +36,8 @@ interface PillarVisual {
   plinthMat: THREE.MeshStandardMaterial;
   currentRow: number;
   currentCol: number;
+  velRow: number;
+  velCol: number;
   targetRow: number;
   targetCol: number;
   linkGroup?: string;
@@ -48,6 +56,8 @@ export class SceneManager {
   private scene: THREE.Scene;
   private camera: THREE.OrthographicCamera;
   private levelGroup = new THREE.Group();
+  private sceneMode: 'GAME' | 'LOBBY' = 'LOBBY';
+  private activeSkinSrc = '/assets/lumi-fox.jpg';
   private raycaster = new THREE.Raycaster();
   private floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
@@ -64,6 +74,14 @@ export class SceneManager {
   private activeDragPillarId: string | null = null;
   private showFirstMovePulse = false;
   private bridgeOverlays = new Map<string, THREE.Mesh>();
+  private bridgeShaderMats = new Map<string, THREE.ShaderMaterial>();
+  private godRayMats: THREE.ShaderMaterial[] = [];
+  private mistMat: THREE.ShaderMaterial | null = null;
+  private fernGroups: Array<{ group: THREE.Group; phase: number; baseRotZ: number }> = [];
+  private emberPoints: THREE.Points | null = null;
+  private emberOrigin = new THREE.Vector3();
+  private baseCamPos = new THREE.Vector3(9, 13.5, 17.5);
+  private shakeIntensity = 0;
   private tileStateOverlays = new Map<string, THREE.Mesh>();
   private ghostMesh: THREE.Mesh | null = null;
   private hintRing: THREE.Mesh | null = null;
@@ -84,12 +102,28 @@ export class SceneManager {
   private fireflyRing: THREE.Mesh | null = null;
   private fairyState: 'TRAPPED' | 'FLYING' | 'GONE' = 'TRAPPED';
   private fairyOrigin = new THREE.Vector3();
-  private fairyTex: THREE.CanvasTexture;
+  private fairyTex: THREE.Texture;
   private foxGroup: THREE.Group | null = null;
   private foxSpriteMat: THREE.SpriteMaterial | null = null;
-  private foxTex: THREE.CanvasTexture | null = null;
+  private foxTex: THREE.Texture | null = null;
   private hearthLight: THREE.PointLight | null = null;
   private burrowInnerMat: THREE.MeshStandardMaterial | null = null;
+  private burrowBeadMats: THREE.MeshBasicMaterial[] = [];
+  private skinTint = '#ffffff';
+  private stepSparkColor = '#bae6fd';
+  private themeHearth = '#ffaa44';
+  private themeInner = '#92400e';
+  private themeInnerEmissive = '#b45309';
+  private themeBeads: [string, string, string] = ['#fde047', '#fda4af', '#7dd3fc'];
+  private worldBgHex = '#0f1430';
+  private worldTileLightHex = '#ffffff';
+  private worldTileDarkHex = '#efe2cb';
+  private worldBorderHex = '#252d52';
+  private worldPillarTintHex = '#ffffff';
+  private worldSporeHex = '#7dd3fc';
+  private worldTileMats: Array<{ mat: THREE.MeshStandardMaterial; isLight: boolean }> = [];
+  private worldBorderMat: THREE.MeshStandardMaterial | null = null;
+  private worldPillarMats: Array<{ mat: THREE.MeshStandardMaterial; baseHex: string }> = [];
   private dustPoints: THREE.Points | null = null;
   private coolSpores: THREE.Points | null = null;
   private smokePuffs: SmokePuff[] = [];
@@ -101,6 +135,7 @@ export class SceneManager {
 
   private width = 1;
   private height = 1;
+  readonly assetsReady: Promise<void>;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({
@@ -130,6 +165,7 @@ export class SceneManager {
     this.composer.addPass(new OutputPass());
 
     this.scene.add(this.levelGroup);
+    this.levelGroup.visible = this.sceneMode === 'GAME';
 
     for (let i = 0; i < 4; i++) this.stoneTexCache.push(createSandstoneTexture(i));
     this.stoneBump = createStoneBumpTexture();
@@ -137,7 +173,7 @@ export class SceneManager {
     this.particleTex = createParticleTexture();
     this.fairyTex = createFairyTexture();
 
-    void loadLumiTexture().then((tex) => {
+    const lumiPromise = loadLumiTexture().then((tex) => {
       this.foxTex = tex;
       if (tex && this.foxSpriteMat) {
         this.foxSpriteMat.map = tex;
@@ -145,7 +181,7 @@ export class SceneManager {
       }
     });
 
-    void loadFairyTexture().then((tex) => {
+    const berryPromise = loadFairyTexture().then((tex) => {
       if (!tex) return;
       this.fairyTex = tex;
       if (this.fairySprite) {
@@ -153,6 +189,8 @@ export class SceneManager {
         this.fairySprite.material.needsUpdate = true;
       }
     });
+
+    this.assetsReady = Promise.all([lumiPromise, berryPromise]).then(() => undefined);
   }
 
   resize(width: number, height: number): void {
@@ -184,6 +222,15 @@ export class SceneManager {
     this.camera.updateProjectionMatrix();
   }
 
+  setSceneMode(mode: 'GAME' | 'LOBBY'): void {
+    if (this.sceneMode === mode) return;
+    this.sceneMode = mode;
+    this.levelGroup.visible = mode === 'GAME';
+    if (mode === 'GAME') {
+      this.updateCameraFrustum();
+    }
+  }
+
   private gridToWorld(row: number, col: number): THREE.Vector3 {
     const rows = this.currentLevel?.rows ?? 6;
     const cols = this.currentLevel?.cols ?? 6;
@@ -200,7 +247,8 @@ export class SceneManager {
   }
 
   /**
-   * Direct 3D mesh raycast — accurately picks tall pillars even when tapped near their top.
+   * Direct 3D mesh raycast + forgiving floor-plane proximity fallback so
+   * small-screen mobile thumbs never miss a pillar grab.
    */
   pickPillarId(clientX: number, clientY: number, rect: DOMRect): string | null {
     const rc = this.getRaycaster(clientX, clientY, rect);
@@ -209,8 +257,28 @@ export class SceneManager {
       meshes.push(...vis.hitMeshes);
     }
     const hits = rc.intersectObjects(meshes, false);
-    if (hits.length === 0) return null;
-    return (hits[0].object.userData.pillarId as string) ?? null;
+    if (hits.length > 0) {
+      return (hits[0].object.userData.pillarId as string) ?? null;
+    }
+
+    // Forgiving touch fallback on floor plane (within 0.58 tile radius of any pillar center)
+    const floorHit = new THREE.Vector3();
+    if (rc.ray.intersectPlane(this.floorPlane, floorHit) && this.currentLevel) {
+      const { rows, cols } = this.currentLevel;
+      const gRow = floorHit.z + (rows - 1) / 2;
+      const gCol = floorHit.x + (cols - 1) / 2;
+      let bestId: string | null = null;
+      let bestDist = 0.58;
+      for (const vis of this.pillarVisuals.values()) {
+        const d = Math.hypot(gRow - vis.currentRow, gCol - vis.currentCol);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = vis.id;
+        }
+      }
+      return bestId;
+    }
+    return null;
   }
 
   screenToGrid(clientX: number, clientY: number, rect: DOMRect): GridPos {
@@ -227,12 +295,22 @@ export class SceneManager {
 
   loadLevel(level: LevelDefinition): void {
     this.currentLevel = level;
+    this.scene.background = new THREE.Color(this.worldBgHex);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.set(this.worldBgHex);
+    }
     this.pillarVisuals.clear();
     this.linkArcs = [];
     this.trackMats.clear();
     this.activeDragPillarId = null;
     this.showFirstMovePulse = level.id === 1;
     this.bridgeOverlays.clear();
+    this.bridgeShaderMats.clear();
+    this.godRayMats = [];
+    this.mistMat = null;
+    this.fernGroups = [];
+    this.emberPoints = null;
+    this.shakeIntensity = 0;
     this.tileStateOverlays.clear();
     this.smokePuffs = [];
     this.ghostMesh = null;
@@ -250,8 +328,12 @@ export class SceneManager {
     this.foxSpriteMat = null;
     this.hearthLight = null;
     this.burrowInnerMat = null;
+    this.burrowBeadMats = [];
     this.dustPoints = null;
     this.coolSpores = null;
+    this.worldTileMats = [];
+    this.worldBorderMat = null;
+    this.worldPillarMats = [];
 
     while (this.levelGroup.children.length > 0) {
       this.levelGroup.remove(this.levelGroup.children[0]);
@@ -284,19 +366,7 @@ export class SceneManager {
       UP: [0, 12, 12],
     };
 
-    // Soft feathered gradient texture for natural dusty sunbeams (no harsh cone edge!)
-    const beamCanvas = document.createElement('canvas');
-    beamCanvas.width = 128;
-    beamCanvas.height = 256;
-    const bctx = beamCanvas.getContext('2d')!;
-    const bg = bctx.createLinearGradient(0, 0, 0, 256);
-    bg.addColorStop(0, 'rgba(255, 226, 150, 0.28)');
-    bg.addColorStop(0.55, 'rgba(255, 226, 150, 0.12)');
-    bg.addColorStop(1, 'rgba(255, 226, 150, 0)');
-    bctx.fillStyle = bg;
-    bctx.fillRect(0, 0, 128, 256);
-    const beamTex = new THREE.CanvasTexture(beamCanvas);
-
+    // Volumetric GLSL God-Rays (smooth fresnel falloff + drifting golden dust ribbons!)
     for (const src of level.sunSources) {
       const [lx, ly, lz] = dirVectors[src.direction];
       const sun = new THREE.DirectionalLight('#ffdf92', level.sunSources.length > 1 ? 1.85 : 2.55);
@@ -312,19 +382,13 @@ export class SceneManager {
       sun.shadow.bias = -0.0007;
       this.levelGroup.add(sun);
 
+      const rayMat = createGodRayMaterial();
+      this.godRayMats.push(rayMat);
       const beam = new THREE.Mesh(
-        new THREE.CylinderGeometry(1.3, 4.6, 15, 24, 1, true),
-        new THREE.MeshBasicMaterial({
-          map: beamTex,
-          color: '#ffe8a8',
-          transparent: true,
-          opacity: 0.14,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        })
+        new THREE.CylinderGeometry(1.5, 5.2, 16.5, 32, 1, true),
+        rayMat
       );
-      beam.position.set(lx * 0.34, 4.6, lz * 0.34);
+      beam.position.set(lx * 0.34, 4.7, lz * 0.34);
       beam.quaternion.setFromUnitVectors(
         new THREE.Vector3(0, 1, 0),
         new THREE.Vector3(lx, ly, lz).normalize()
@@ -345,27 +409,12 @@ export class SceneManager {
     bed.receiveShadow = true;
     this.levelGroup.add(bed);
 
-    // Soft bioluminescent cavern mist halo floating beneath the stone rim
-    const mistCanvas = document.createElement('canvas');
-    mistCanvas.width = 256;
-    mistCanvas.height = 256;
-    const mctx = mistCanvas.getContext('2d')!;
-    const mGrad = mctx.createRadialGradient(128, 128, 18, 128, 128, 124);
-    mGrad.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
-    mGrad.addColorStop(0.55, 'rgba(129, 140, 248, 0.12)');
-    mGrad.addColorStop(1, 'rgba(19, 26, 54, 0)');
-    mctx.fillStyle = mGrad;
-    mctx.fillRect(0, 0, 256, 256);
-    const mistTex = new THREE.CanvasTexture(mistCanvas);
+    // Animated GLSL bioluminescent cavern mist undulating beneath the floating courtyard
+    const mistMat = createMistShaderMaterial();
+    this.mistMat = mistMat;
     const mistPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(Math.max(rows, cols) * 2.55, Math.max(rows, cols) * 2.55),
-      new THREE.MeshBasicMaterial({
-        map: mistTex,
-        transparent: true,
-        opacity: 0.9,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
+      new THREE.PlaneGeometry(Math.max(rows, cols) * 2.85, Math.max(rows, cols) * 2.85),
+      mistMat
     );
     mistPlane.rotation.x = -Math.PI / 2;
     mistPlane.position.y = -0.24;
@@ -374,11 +423,12 @@ export class SceneManager {
     const tileGeo = new THREE.BoxGeometry(0.95, 0.24, 0.95);
     const overlayGeo = new THREE.PlaneGeometry(0.68, 0.68);
     const rimMat = new THREE.MeshStandardMaterial({
-      color: '#252d52',
+      color: this.worldBorderHex,
       bumpMap: this.stoneBump,
       bumpScale: 0.045,
       roughness: 0.9,
     });
+    this.worldBorderMat = rimMat;
     const mossMat = new THREE.MeshStandardMaterial({ color: '#3f7a58', roughness: 0.92 });
     const pebbleMat = new THREE.MeshStandardMaterial({ color: '#4c577d', roughness: 0.88 });
 
@@ -388,33 +438,29 @@ export class SceneManager {
         const playable = r >= 0 && r < rows && c >= 0 && c < cols && !isVoidTile(level, r, c);
 
         if (playable) {
-          const slab = new THREE.Mesh(
-            tileGeo,
-            new THREE.MeshStandardMaterial({
-              map: this.stoneTexCache[(r * 3 + c * 5) % this.stoneTexCache.length],
-              bumpMap: this.stoneBump,
-              bumpScale: 0.035,
-              roughness: 0.86,
-            })
-          );
+          const isLight = (r + c) % 2 === 0;
+          const tileMat = new THREE.MeshStandardMaterial({
+            color: isLight ? this.worldTileLightHex : this.worldTileDarkHex,
+            map: this.stoneTexCache[(r * 3 + c * 5) % this.stoneTexCache.length],
+            bumpMap: this.stoneBump,
+            bumpScale: 0.035,
+            roughness: 0.86,
+          });
+          this.worldTileMats.push({ mat: tileMat, isLight });
+          const slab = new THREE.Mesh(tileGeo, tileMat);
           slab.position.set(pos.x, -0.12, pos.z);
           slab.receiveShadow = true;
           slab.castShadow = true;
           this.levelGroup.add(slab);
 
-          const ov = new THREE.Mesh(
-            overlayGeo,
-            new THREE.MeshBasicMaterial({
-              color: '#7dd3fc',
-              transparent: true,
-              opacity: 0,
-              depthWrite: false,
-            })
-          );
+          const shMat = createBridgeShimmerMaterial();
+          shMat.uniforms.uOffset.value = r + c;
+          const ov = new THREE.Mesh(overlayGeo, shMat);
           ov.rotation.x = -Math.PI / 2;
-          ov.position.set(pos.x, 0.011, pos.z);
+          ov.position.set(pos.x, 0.012, pos.z);
           this.levelGroup.add(ov);
           this.bridgeOverlays.set(`${r},${c}`, ov);
+          this.bridgeShaderMats.set(`${r},${c}`, shMat);
 
           // Clear visual indicator for SAFE (deep indigo) vs PARTIAL-SUN UNSAFE (warm amber)
           const stateOv = new THREE.Mesh(
@@ -496,6 +542,12 @@ export class SceneManager {
 
     this.addLanternPost(botL.x + 0.15, botL.z - 0.55);
     this.addLanternPost(topR.x - 0.8, topR.z + 0.1);
+
+    // Swaying bioluminescent cave fern clusters framing the sanctuary corners
+    this.addFernCluster(topL.x + 0.35, topL.z + 1.05, 0.2, '#34d399');
+    this.addFernCluster(botL.x - 0.15, botL.z - 0.95, 1.3, '#2dd4bf');
+    this.addFernCluster(botR.x - 0.15, botR.z - 0.85, 2.4, '#38bdf8');
+    this.addFernCluster(sideR.x - 0.2, sideR.z - 0.75, 3.6, '#34d399');
 
     // Distant scenic outer cavern cliffs & soft glowing groves to fill widescreen Landscape sides!
     const farCliffMat = new THREE.MeshStandardMaterial({
@@ -605,6 +657,32 @@ export class SceneManager {
     pt.position.set(0, 0.75, 0);
     g.add(pt);
     this.levelGroup.add(g);
+  }
+
+  private addFernCluster(wx: number, wz: number, phase: number, glowHex: string): void {
+    const g = new THREE.Group();
+    g.position.set(wx, 0.06, wz);
+    const frondMat = new THREE.MeshStandardMaterial({
+      color: '#2d6a54',
+      emissive: glowHex,
+      emissiveIntensity: 0.28,
+      roughness: 0.78,
+      side: THREE.DoubleSide,
+    });
+    for (let i = 0; i < 5; i++) {
+      const ang = (i / 5) * Math.PI * 2 + phase;
+      const frond = new THREE.Mesh(
+        new THREE.ConeGeometry(0.11, 0.58 + (i % 2) * 0.16, 4),
+        frondMat
+      );
+      frond.scale.set(0.65, 1, 0.18);
+      frond.position.set(Math.cos(ang) * 0.14, 0.24, Math.sin(ang) * 0.14);
+      frond.rotation.y = -ang + Math.PI / 2;
+      frond.rotation.x = 0.52;
+      g.add(frond);
+    }
+    this.levelGroup.add(g);
+    this.fernGroups.push({ group: g, phase, baseRotZ: 0 });
   }
 
   private addLanternPost(wx: number, wz: number): void {
@@ -720,15 +798,40 @@ export class SceneManager {
     burrow.add(light);
     this.hearthLight = light;
 
-    // Tiny subtle fairy-light beads along the stone arch rim
-    const beadColors = ['#fde047', '#fda4af', '#7dd3fc'];
+    // Tiny warm glowing hearth embers drifting softly upward from the cozy den
+    this.emberOrigin.set(gp.x + 0.58, 0.28, gp.z - 0.18);
+    const eCount = 16;
+    const ePos = new Float32Array(eCount * 3);
+    for (let i = 0; i < eCount; i++) {
+      ePos[i * 3] = this.emberOrigin.x + (Math.random() - 0.5) * 0.65;
+      ePos[i * 3 + 1] = this.emberOrigin.y + Math.random() * 1.6;
+      ePos[i * 3 + 2] = this.emberOrigin.z + (Math.random() - 0.5) * 0.65;
+    }
+    const eGeo = new THREE.BufferGeometry();
+    eGeo.setAttribute('position', new THREE.BufferAttribute(ePos, 3));
+    const embers = new THREE.Points(
+      eGeo,
+      new THREE.PointsMaterial({
+        map: this.particleTex,
+        color: '#ffb84d',
+        size: 0.16,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.levelGroup.add(embers);
+    this.emberPoints = embers;
+
+    // Tiny subtle fairy-light beads along the stone arch rim (themed live!)
+    this.burrowBeadMats = [];
     for (let i = 0; i < 3; i++) {
       const t = 0.25 + i * 0.25;
       const angle = t * Math.PI;
-      const bead = new THREE.Mesh(
-        new THREE.SphereGeometry(0.048, 8, 8),
-        new THREE.MeshBasicMaterial({ color: beadColors[i] })
-      );
+      const bm = new THREE.MeshBasicMaterial({ color: this.themeBeads[i] });
+      this.burrowBeadMats.push(bm);
+      const bead = new THREE.Mesh(new THREE.SphereGeometry(0.048, 8, 8), bm);
       bead.position.set(Math.cos(angle) * 0.56, 0.08 + Math.sin(angle) * 0.56, 0.32);
       burrow.add(bead);
     }
@@ -830,10 +933,11 @@ export class SceneManager {
       group.position.set(pos.x, 0, pos.z);
 
       const plinthMat = new THREE.MeshStandardMaterial({
-        color: p.momentum ? '#1e3a5f' : p.linkGroup ? '#3b1d5e' : '#333b52',
-        bumpMap: this.stoneBump,
+        color: p.momentum ? '#155e75' : p.linkGroup ? '#3b1d5e' : '#333b52',
+        bumpMap: p.momentum ? undefined : this.stoneBump,
         bumpScale: 0.03,
-        roughness: 0.8,
+        roughness: p.momentum ? 0.14 : 0.8,
+        metalness: p.momentum ? 0.25 : 0.05,
       });
       const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.14, 0.84), plinthMat);
       plinth.position.y = 0.07;
@@ -842,32 +946,64 @@ export class SceneManager {
       plinth.userData.pillarId = p.id;
       group.add(plinth);
 
+      // Soft ambient-occlusion contact shadow hugging the floor so every pillar feels grounded
+      const ao = new THREE.Mesh(
+        new THREE.CircleGeometry(0.56, 16),
+        new THREE.MeshBasicMaterial({
+          color: '#060814',
+          transparent: true,
+          opacity: 0.36,
+          depthWrite: false,
+        })
+      );
+      ao.rotation.x = -Math.PI / 2;
+      ao.position.y = 0.008;
+      group.add(ao);
+
       // Keep visual height aligned with 45° sun elevation so real-time shadows match core rules 1:1
       const h = p.shadowLength + 0.35;
       const isShort = p.shadowLength <= 2;
       const isTall = p.shadowLength >= 4;
       const topR = isShort ? 0.37 : isTall ? 0.27 : 0.32;
       const botR = isShort ? 0.41 : isTall ? 0.38 : 0.38;
-      const sides = isShort ? 4 : isTall ? 8 : 6;
+      const sides = p.momentum ? 6 : isShort ? 4 : isTall ? 8 : 6;
       const baseColor = p.momentum
-        ? '#dbeafe'
+        ? '#7dd3fc'
         : p.linkGroup
-          ? '#f3e8ff'
+          ? '#ddd6fe'
           : isShort
             ? '#f5e6d3'
             : isTall
               ? '#e2e8f0'
               : '#ffffff';
 
+      const monolithMat = p.momentum
+        ? new THREE.MeshStandardMaterial({
+            map: this.monolithTex,
+            bumpMap: this.stoneBump,
+            bumpScale: 0.085,
+            color: '#a8e4ff',
+            emissive: '#38bdf8',
+            emissiveIntensity: 0.12,
+            roughness: 0.52,
+            transparent: true,
+            opacity: 0.98,
+          })
+        : new THREE.MeshStandardMaterial({
+            map: this.monolithTex,
+            bumpMap: this.stoneBump,
+            bumpScale: 0.05,
+            color: baseColor,
+            roughness: 0.84,
+          });
+      if (!p.momentum) {
+        monolithMat.color.set(baseColor).multiply(new THREE.Color(this.worldPillarTintHex));
+        this.worldPillarMats.push({ mat: monolithMat, baseHex: baseColor });
+      }
+
       const monolith = new THREE.Mesh(
         new THREE.CylinderGeometry(topR, botR, h - 0.14, sides),
-        new THREE.MeshStandardMaterial({
-          map: this.monolithTex,
-          bumpMap: this.stoneBump,
-          bumpScale: 0.05,
-          color: baseColor,
-          roughness: p.momentum ? 0.4 : 0.84,
-        })
+        monolithMat
       );
       monolith.position.y = 0.14 + (h - 0.14) / 2;
       if (isShort) monolith.rotation.y = Math.PI / 4;
@@ -876,8 +1012,8 @@ export class SceneManager {
       monolith.userData.pillarId = p.id;
       group.add(monolith);
 
-      // Subtle collar/rune band to make heights visually distinct at a glance
-      const bandColor = p.momentum ? '#38bdf8' : p.linkGroup ? '#c084fc' : isTall ? '#fbbf24' : '#94a3b8';
+      // Subtle collar/rune band (matching height & type across all pillars)
+      const bandColor = p.momentum ? '#bae6fd' : p.linkGroup ? '#c084fc' : isTall ? '#fbbf24' : '#94a3b8';
       const band = new THREE.Mesh(
         new THREE.CylinderGeometry(topR + 0.035, topR + 0.045, 0.07, sides),
         new THREE.MeshStandardMaterial({
@@ -912,6 +1048,8 @@ export class SceneManager {
         plinthMat,
         currentRow: p.row,
         currentCol: p.col,
+        velRow: 0,
+        velCol: 0,
         targetRow: p.row,
         targetCol: p.col,
         linkGroup: p.linkGroup,
@@ -1030,39 +1168,12 @@ export class SceneManager {
     sprite.scale.set(0.42, 0.42, 1);
     sprite.position.y = 0.03;
 
-    // Dark mystical shadow-violet aura pool on the floor underneath
-    const darkAura = new THREE.Mesh(
-      new THREE.CircleGeometry(0.32, 20),
-      new THREE.MeshBasicMaterial({
-        color: '#2e1065',
-        transparent: true,
-        opacity: 0.72,
-        depthWrite: false,
-      })
-    );
-    darkAura.rotation.x = -Math.PI / 2;
-    darkAura.position.y = -0.255;
-
-    // Soft glowing dark-purple rim ring pulsing gently around the berry
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.16, 0.23, 20),
-      new THREE.MeshBasicMaterial({
-        color: '#7c3aed',
-        transparent: true,
-        opacity: 0.78,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      })
-    );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = -0.245;
-
-    const pt = new THREE.PointLight('#6d28d9', 1.25, 2.1);
-    g.add(darkAura, ring, sprite, pt);
+    const pt = new THREE.PointLight('#fb7185', 1.15, 2.0);
+    g.add(sprite, pt);
     this.levelGroup.add(g);
     this.fireflyGroup = g;
     this.fairySprite = sprite;
-    this.fireflyRing = ring;
+    this.fireflyRing = null;
   }
 
   private buildFox(level: LevelDefinition): void {
@@ -1150,7 +1261,7 @@ export class SceneManager {
 
     // Dual-tone enchanted cave spores: warm golden sun motes + cool moonlit cyan wisps
     this.dustPoints = makeLayer(34, '#fde68a', 0.22, 0.62);
-    this.coolSpores = makeLayer(24, '#7dd3fc', 0.18, 0.44);
+    this.coolSpores = makeLayer(24, this.worldSporeHex, 0.18, 0.44);
   }
 
   private spawnBurst(
@@ -1190,7 +1301,7 @@ export class SceneManager {
   }
 
   spawnFireflyBurst(row: number, col: number): void {
-    this.spawnBurst(row, col, '#e9d5ff', 12, 1.25, 0.36, 0.085);
+    this.spawnBurst(row, col, '#fb7185', 12, 1.25, 0.36, 0.085);
     this.spawnBurst(row, col, '#fde047', 8, 0.72, 0.32, 0.065);
   }
 
@@ -1203,24 +1314,90 @@ export class SceneManager {
   }
 
   spawnPillarMovePuff(row: number, col: number, kind: 'normal' | 'ice' | 'link'): void {
+    this.shakeIntensity = Math.max(this.shakeIntensity, kind === 'ice' ? 0.16 : 0.09);
     if (kind === 'ice') {
-      this.spawnBurst(row, col, '#7dd3fc', 10, 0.95, 0.16, 0.07);
+      this.spawnBurst(row, col, '#7dd3fc', 12, 1.05, 0.16, 0.07);
     } else if (kind === 'link') {
-      this.spawnBurst(row, col, '#e879f9', 10, 0.9, 0.25, 0.07);
+      this.spawnBurst(row, col, '#e879f9', 12, 0.95, 0.25, 0.07);
     } else {
-      this.spawnBurst(row, col, '#d6c7b2', 7, 0.6, 0.14, 0.085);
+      this.spawnBurst(row, col, '#d6c7b2', 8, 0.65, 0.14, 0.085);
     }
   }
 
   spawnGateUnlockBurst(): void {
     if (!this.currentLevel) return;
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.12);
     const { row, col } = this.currentLevel.burrowGoal;
-    this.spawnBurst(row, col + 0.35, '#fde047', 14, 1.25, 0.55, 0.085);
-    this.spawnBurst(row, col + 0.35, '#6ee7b7', 8, 0.85, 0.5, 0.07);
+    this.spawnBurst(row, col + 0.35, '#fde047', 16, 1.3, 0.55, 0.085);
+    this.spawnBurst(row, col + 0.35, '#6ee7b7', 10, 0.9, 0.5, 0.07);
+  }
+
+  setCosmetics(
+    sparkColor: string,
+    world: {
+      bgHex: string;
+      tileLightHex: string;
+      tileDarkHex: string;
+      borderHex: string;
+      pillarTintHex: string;
+      sporeHex: string;
+      hearthColor: string;
+      innerColor: string;
+      innerEmissive: string;
+      beads: [string, string, string];
+    },
+    skinSrc = '/assets/skins/snow.png'
+  ): void {
+    this.skinTint = '#ffffff';
+    this.stepSparkColor = sparkColor;
+    this.worldBgHex = world.bgHex;
+    this.worldTileLightHex = world.tileLightHex;
+    this.worldTileDarkHex = world.tileDarkHex;
+    this.worldBorderHex = world.borderHex;
+    this.worldPillarTintHex = world.pillarTintHex;
+    this.worldSporeHex = world.sporeHex;
+    this.themeHearth = world.hearthColor;
+    this.themeInner = world.innerColor;
+    this.themeInnerEmissive = world.innerEmissive;
+    this.themeBeads = world.beads;
+
+    // Apply directly to live Three.js scene, fog, tiles, pillars, spores & burrow
+    this.scene.background = new THREE.Color(world.bgHex);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.set(world.bgHex);
+    }
+    if (this.worldBorderMat) {
+      this.worldBorderMat.color.set(world.borderHex);
+    }
+    for (const t of this.worldTileMats) {
+      t.mat.color.set(t.isLight ? world.tileLightHex : world.tileDarkHex);
+    }
+    const pTint = new THREE.Color(world.pillarTintHex);
+    for (const p of this.worldPillarMats) {
+      p.mat.color.set(p.baseHex).multiply(pTint);
+    }
+    if (this.coolSpores) {
+      (this.coolSpores.material as THREE.PointsMaterial).color.set(world.sporeHex);
+    }
+    this.burrowBeadMats.forEach((bm, idx) => {
+      bm.color.set(world.beads[idx] ?? world.beads[0]);
+    });
+
+    if (skinSrc !== this.activeSkinSrc) {
+      this.activeSkinSrc = skinSrc;
+      void loadChromaKeyTexture(skinSrc).then((tex) => {
+        if (!tex || this.activeSkinSrc !== skinSrc) return;
+        this.foxTex = tex;
+        if (this.foxSpriteMat) {
+          this.foxSpriteMat.map = tex;
+          this.foxSpriteMat.needsUpdate = true;
+        }
+      });
+    }
   }
 
   spawnFoxStepSpark(row: number, col: number): void {
-    this.spawnBurst(row, col, '#bae6fd', 4, 0.38, 0.12, 0.055);
+    this.spawnBurst(row, col, this.stepSparkColor, 4, 0.38, 0.12, 0.055);
   }
 
   spawnWinBurst(): void {
@@ -1231,6 +1408,7 @@ export class SceneManager {
   }
 
   spawnBurnSmoke(row: number, col: number): void {
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.18);
     const pos = this.gridToWorld(row, col);
     for (let i = 0; i < 6; i++) {
       const mesh = new THREE.Mesh(
@@ -1285,13 +1463,26 @@ export class SceneManager {
     foxStatus: 'IDLE' | 'BURN' | 'RUNNING' | 'WON',
     hintStep: SolutionStep | null
   ): void {
+    if (this.sceneMode === 'LOBBY') {
+      return;
+    }
+
+    // Buttery damped spring physics for pillars (weighted glide + subtle settle!)
+    const stiffness = 195;
+    const damping = 18;
+    const stepDt = Math.min(dt, 0.033);
+
     for (const p of pillars) {
       const vis = this.pillarVisuals.get(p.id);
       if (!vis) continue;
       vis.targetRow = p.row;
       vis.targetCol = p.col;
-      vis.currentRow += (vis.targetRow - vis.currentRow) * Math.min(1, dt * 16);
-      vis.currentCol += (vis.targetCol - vis.currentCol) * Math.min(1, dt * 16);
+      const ar = (vis.targetRow - vis.currentRow) * stiffness - vis.velRow * damping;
+      const ac = (vis.targetCol - vis.currentCol) * stiffness - vis.velCol * damping;
+      vis.velRow += ar * stepDt;
+      vis.velCol += ac * stepDt;
+      vis.currentRow += vis.velRow * stepDt;
+      vis.currentCol += vis.velCol * stepDt;
       const wp = this.gridToWorld(vis.currentRow, vis.currentCol);
       vis.group.position.set(wp.x, 0, wp.z);
 
@@ -1370,9 +1561,16 @@ export class SceneManager {
     if (this.foxGroup) {
       this.foxGroup.visible = foxStatus !== 'WON';
       const wp = this.gridToWorld(foxRow, foxCol);
-      this.foxGroup.position.set(wp.x, Math.sin(elapsed * 4.2) * 0.035, wp.z);
+      const hop = foxStatus === 'RUNNING' ? Math.abs(Math.sin(elapsed * 14)) * 0.22 : Math.sin(elapsed * 4.2) * 0.035;
+      this.foxGroup.position.set(wp.x, hop, wp.z);
+      if (foxStatus === 'RUNNING') {
+        const stretch = 1 + Math.sin(elapsed * 28) * 0.07;
+        this.foxGroup.scale.set(1 / Math.sqrt(stretch), stretch, 1);
+      } else {
+        this.foxGroup.scale.set(1, 1, 1);
+      }
       if (this.foxSpriteMat) {
-        this.foxSpriteMat.color.set(foxStatus === 'BURN' ? '#fb923c' : '#dce6f5');
+        this.foxSpriteMat.color.set(foxStatus === 'BURN' ? '#fb923c' : this.skinTint);
       }
     }
 
@@ -1400,7 +1598,7 @@ export class SceneManager {
         this.hearthLight.color.set('#f43f5e');
         this.hearthLight.intensity = 3.2 + Math.sin(elapsed * 5.2) * 0.6;
       } else {
-        this.hearthLight.color.set('#ffaa44');
+        this.hearthLight.color.set(this.themeHearth);
         this.hearthLight.intensity = 3.2 + Math.sin(elapsed * 6.5) * 0.35;
       }
     }
@@ -1411,8 +1609,8 @@ export class SceneManager {
         this.burrowInnerMat.emissive.set('#e11d48');
         this.burrowInnerMat.emissiveIntensity = 0.85 + Math.sin(elapsed * 5.2) * 0.25;
       } else {
-        this.burrowInnerMat.color.set('#92400e');
-        this.burrowInnerMat.emissive.set('#b45309');
+        this.burrowInnerMat.color.set(this.themeInner);
+        this.burrowInnerMat.emissive.set(this.themeInnerEmissive);
         this.burrowInnerMat.emissiveIntensity = 0.65;
       }
     }
@@ -1441,10 +1639,22 @@ export class SceneManager {
       }
     }
 
-    for (const [k, ov] of this.bridgeOverlays) {
-      (ov.material as THREE.MeshBasicMaterial).opacity = bridgeSet.has(k)
-        ? 0.24 + Math.sin(elapsed * 4) * 0.06
-        : 0;
+    for (const [k, shMat] of this.bridgeShaderMats) {
+      shMat.uniforms.uTime.value = elapsed;
+      shMat.uniforms.uActive.value = bridgeSet.has(k) ? 1.0 : 0.0;
+    }
+
+    for (const rayMat of this.godRayMats) {
+      rayMat.uniforms.uTime.value = elapsed;
+    }
+
+    if (this.mistMat) {
+      this.mistMat.uniforms.uTime.value = elapsed;
+    }
+
+    for (const fg of this.fernGroups) {
+      fg.group.rotation.z = fg.baseRotZ + Math.sin(elapsed * 1.45 + fg.phase) * 0.065;
+      fg.group.rotation.x = Math.cos(elapsed * 1.15 + fg.phase) * 0.04;
     }
 
     if (this.goalRing) {
@@ -1534,6 +1744,41 @@ export class SceneManager {
       }
       attr.needsUpdate = true;
     }
+
+    if (this.emberPoints) {
+      const attr = this.emberPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < attr.count; i++) {
+        let y = attr.getY(i) + dt * (0.42 + (i % 3) * 0.14);
+        if (y > this.emberOrigin.y + 1.85) {
+          y = this.emberOrigin.y;
+          attr.setX(i, this.emberOrigin.x + (Math.random() - 0.5) * 0.55);
+          attr.setZ(i, this.emberOrigin.z + (Math.random() - 0.5) * 0.55);
+        } else {
+          attr.setX(i, attr.getX(i) + Math.sin(elapsed * 2.2 + i) * dt * 0.12);
+        }
+        attr.setY(i, y);
+      }
+      attr.needsUpdate = true;
+    }
+
+    // Gentle living diorama camera breathing + tactile micro-shake on heavy impacts
+    const breathX = Math.sin(elapsed * 0.35) * 0.14;
+    const breathY = Math.cos(elapsed * 0.28) * 0.09;
+    let shakeX = 0;
+    let shakeY = 0;
+    if (this.shakeIntensity > 0.002) {
+      shakeX = (Math.random() - 0.5) * this.shakeIntensity;
+      shakeY = (Math.random() - 0.5) * this.shakeIntensity;
+      this.shakeIntensity *= Math.pow(0.008, dt);
+    } else {
+      this.shakeIntensity = 0;
+    }
+    this.camera.position.set(
+      this.baseCamPos.x + breathX + shakeX,
+      this.baseCamPos.y + breathY + shakeY,
+      this.baseCamPos.z
+    );
+    this.camera.lookAt(0, 1.05, 0);
 
     this.composer.render();
   }
